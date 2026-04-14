@@ -90,8 +90,6 @@ class DNAEncoder:
     def __init__(self, filter_size: int = 5, zstd_level: int = 9):
         self.filter_size = filter_size
         self.zstd_level = zstd_level
-        self._compressor = zstd.ZstdCompressor(level=zstd_level)
-        self._decompressor = zstd.ZstdDecompressor()
 
     def _extract_structure(self, image: np.ndarray) -> np.ndarray:
         # cv2.medianBlur is significantly faster (~400x) than scipy.ndimage.median_filter
@@ -116,6 +114,9 @@ class DNAEncoder:
         raise ValueError(f"Unsupported image format: dtype={image.dtype}")
 
     def encode(self, image: np.ndarray, mode: CompressionMode) -> bytes:
+        # Create a new compressor for each task to ensure thread-safety
+        compressor = zstd.ZstdCompressor(level=self.zstd_level)
+        
         h, w = image.shape[:2]
         channels = 1 if image.ndim == 2 else image.shape[2]
         pixel_fmt = self._detect_pixel_format(image)
@@ -123,7 +124,7 @@ class DNAEncoder:
 
         if mode == CompressionMode.LOSSLESS:
             # Global Lossless: directly compress the pixel stream
-            payload = self._compressor.compress(image.tobytes())
+            payload = compressor.compress(image.tobytes())
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=0, zstd_level=self.zstd_level,
@@ -133,7 +134,7 @@ class DNAEncoder:
 
         elif mode == CompressionMode.DNA_LOSSY:
             structure = self._extract_structure(image)
-            payload = self._compressor.compress(structure.tobytes())
+            payload = compressor.compress(structure.tobytes())
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
@@ -144,11 +145,11 @@ class DNAEncoder:
         elif mode == CompressionMode.DNA_LOSSLESS:
             structure = self._extract_structure(image)
             noise = self._compute_noise(image, structure)
-            struct_compressed = self._compressor.compress(structure.tobytes())
+            struct_compressed = compressor.compress(structure.tobytes())
             # Use int16 for noise to avoid overflow, but zstandard handles the zeros well.
             # We can optimize this by only using int16 if needed, but for now 
             # let's ensure the payload is packed efficiently.
-            noise_compressed = self._compressor.compress(noise.astype(np.int16).tobytes())
+            noise_compressed = compressor.compress(noise.astype(np.int16).tobytes())
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
@@ -159,6 +160,9 @@ class DNAEncoder:
         raise ValueError("Invalid compression mode")
 
     def decode(self, data: bytes) -> Tuple[np.ndarray, HCXHeader]:
+        # Create a new decompressor for each task to ensure thread-safety
+        decompressor = zstd.ZstdDecompressor()
+        
         header = HCXHeader.unpack(data)
         offset = 30
         h, w, ch = header.height, header.width, header.channels
@@ -171,19 +175,19 @@ class DNAEncoder:
             shape = (h, w, ch)
 
         if header.mode == CompressionMode.LOSSLESS:
-            raw = self._decompressor.decompress(data[offset:])
+            raw = decompressor.decompress(data[offset:])
             image = np.frombuffer(raw, dtype=dtype).reshape(shape)
         
         elif header.mode == CompressionMode.DNA_LOSSY:
-            raw = self._decompressor.decompress(data[offset:offset + header.structure_size])
+            raw = decompressor.decompress(data[offset:offset + header.structure_size])
             image = np.frombuffer(raw, dtype=dtype).reshape(shape)
         
         elif header.mode == CompressionMode.DNA_LOSSLESS:
-            struct_raw = self._decompressor.decompress(data[offset:offset + header.structure_size])
+            struct_raw = decompressor.decompress(data[offset:offset + header.structure_size])
             structure = np.frombuffer(struct_raw, dtype=dtype).reshape(shape)
             
             noise_offset = offset + header.structure_size
-            noise_raw = self._decompressor.decompress(data[noise_offset:noise_offset + header.noise_size])
+            noise_raw = decompressor.decompress(data[noise_offset:noise_offset + header.noise_size])
             noise = np.frombuffer(noise_raw, dtype=np.int16).reshape(shape)
             
             if dtype == np.uint8:
