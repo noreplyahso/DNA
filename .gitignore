@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.env
+
+# Project Specific
+.hcx_archive/
+temp_test/
+*_extracted/
+*.hcx
+benchmark_speed.py
+test_extraction.py
+test_ratios.py
+test_rgba.py
+
+# OS
+.DS_Store
+Thumbs.db

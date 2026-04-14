@@ -1,0 +1,115 @@
+/* DNA Compressor Pro - Modern Dark Theme */
+
+QMainWindow {
+    background-color: #0f111a;
+    color: #e6e6e6;
+}
+
+QWidget {
+    font-family: 'Segoe UI', 'Roboto', sans-serif;
+    font-size: 13px;
+    color: #e6e6e6;
+}
+
+/* Toolbar */
+QToolBar {
+    background-color: #1a1d2b;
+    border-bottom: 1px solid #2d3142;
+    padding: 5px;
+    spacing: 10px;
+}
+
+QToolButton {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 5px 10px;
+}
+
+QToolButton:hover {
+    background-color: #2d3142;
+    border: 1px solid #00b4d8;
+}
+
+/* Table View */
+QTableWidget {
+    background-color: #0f111a;
+    gridline-color: #2d3142;
+    border: none;
+    alternate-background-color: #161925;
+}
+
+QHeaderView::section {
+    background-color: #1a1d2b;
+    padding: 5px;
+    border: 1px solid #2d3142;
+    color: #00b4d8;
+    font-weight: bold;
+}
+
+QTableWidget::item {
+    padding: 5px;
+}
+
+QTableWidget::item:selected {
+    background-color: #2d3142;
+    color: #ffffff;
+}
+
+/* Buttons */
+QPushButton {
+    background-color: #0077b6;
+    border: none;
+    border-radius: 4px;
+    padding: 8px 15px;
+    font-weight: bold;
+}
+
+QPushButton:hover {
+    background-color: #00b4d8;
+}
+
+QPushButton#extractBtn {
+    background-color: #31572c;
+}
+
+QPushButton#extractBtn:hover {
+    background-color: #4f772d;
+}
+
+/* Status Bar */
+QStatusBar {
+    background-color: #1a1d2b;
+    border-top: 1px solid #2d3142;
+}
+
+/* Progress Bar */
+QProgressBar {
+    background-color: #1a1d2b;
+    border: 1px solid #2d3142;
+    border-radius: 5px;
+    text-align: center;
+    height: 15px;
+}
+
+QProgressBar::chunk {
+    background-color: qlineargradient(spread:pad, x1:0, y1:0.5, x2:1, y2:0.5, stop:0 #0077b6, stop:1 #00b4d8);
+    border-radius: 4px;
+}
+
+/* ScrollBar */
+QScrollBar:vertical {
+    border: none;
+    background: #0f111a;
+    width: 10px;
+}
+
+QScrollBar::handle:vertical {
+    background: #2d3142;
+    min-height: 20px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #00b4d8;
+}
