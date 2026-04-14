@@ -113,3 +113,17 @@ QScrollBar::handle:vertical {
 QScrollBar::handle:vertical:hover {
     background: #00b4d8;
 }
+
+QPushButton#primaryButton {
+    background-color: #27ae60;
+    font-weight: bold;
+    border: 2px solid #2ecc71;
+}
+
+QPushButton#primaryButton:hover {
+    background-color: #2ecc71;
+}
+
+QPushButton#primaryButton:pressed {
+    background-color: #1e8449;
+}

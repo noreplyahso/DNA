@@ -96,7 +96,9 @@ class DNAEncoder:
         return cv2.medianBlur(image, self.filter_size)
 
     def _compute_noise(self, image: np.ndarray, structure: np.ndarray) -> np.ndarray:
-        return image.astype(np.int16) - structure.astype(np.int16)
+        # Use modulo arithmetic to store difference in uint8 range [0, 255]
+        # (image - structure) % 256
+        return (image.astype(np.int16) - structure.astype(np.int16)) % 256
 
     def _checksum(self, image: np.ndarray) -> int:
         return binascii.crc32(image.tobytes()) & 0xFFFFFFFF
@@ -146,10 +148,8 @@ class DNAEncoder:
             structure = self._extract_structure(image)
             noise = self._compute_noise(image, structure)
             struct_compressed = compressor.compress(structure.tobytes())
-            # Use int16 for noise to avoid overflow, but zstandard handles the zeros well.
-            # We can optimize this by only using int16 if needed, but for now 
-            # let's ensure the payload is packed efficiently.
-            noise_compressed = compressor.compress(noise.astype(np.int16).tobytes())
+            # Noise is now in uint8 range thanks to modulo, so we use uint8 to save 50% space
+            noise_compressed = compressor.compress(noise.astype(np.uint8).tobytes())
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
@@ -188,12 +188,11 @@ class DNAEncoder:
             
             noise_offset = offset + header.structure_size
             noise_raw = decompressor.decompress(data[noise_offset:noise_offset + header.noise_size])
-            noise = np.frombuffer(noise_raw, dtype=np.int16).reshape(shape)
+            # Reconstruct using modulo arithmetic: (structure + noise) % 256
+            noise_u8 = np.frombuffer(noise_raw, dtype=np.uint8).reshape(shape)
             
-            if dtype == np.uint8:
-                image = np.clip(structure.astype(np.int16) + noise, 0, 255).astype(np.uint8)
-            else:
-                image = np.clip(structure.astype(np.int32) + noise.astype(np.int32), 0, 65535).astype(np.uint16)
+            recon = (structure.astype(np.uint16) + noise_u8.astype(np.uint16)) % 256
+            image = recon.astype(dtype)
         
         return image, header
 

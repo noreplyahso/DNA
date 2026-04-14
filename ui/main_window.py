@@ -139,6 +139,7 @@ class MainWindow(QMainWindow):
         self.toolbar.addWidget(btn_compress)
         
         btn_direct = QPushButton("Compress (Direct)")
+        btn_direct.setObjectName("primaryButton")
         btn_direct.clicked.connect(lambda: self.start_task("compress", CompressionMode.LOSSLESS))
         self.toolbar.addWidget(btn_direct)
         
@@ -262,6 +263,7 @@ class MainWindow(QMainWindow):
             # Update table with results
             results = data['results']
             self.table.setRowCount(0)
+            has_increase = False
             for res in results:
                 row = self.table.rowCount()
                 self.table.insertRow(row)
@@ -277,8 +279,14 @@ class MainWindow(QMainWindow):
                     savings_item.setForeground(Qt.green)
                 elif savings < 0:
                     savings_item.setForeground(Qt.red)
+                    has_increase = True
                 
                 self.table.setItem(row, 3, savings_item)
+            
+            if has_increase:
+                QMessageBox.warning(self, "Compression Warning", 
+                    "Some files increased in size. For screenshots and digital images, "
+                    "please use 'Compress (Direct)' for better results.")
             
             QMessageBox.information(self, "Success", f"Archive created at:\n{data['output']}")
         else:
