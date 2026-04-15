@@ -209,6 +209,26 @@ def test_exact_batch_archive_roundtrip():
         )
 
 
+def test_exact_archive_large_file_policy_is_adaptive():
+    archive = ExactArchive()
+    assert archive._zstd_levels_for_size(archive.medium_file_threshold - 1) == (3, 9, 19, 22)
+    assert archive._zstd_levels_for_size(archive.medium_file_threshold) == (3, 9, 19)
+    assert archive._zstd_levels_for_size(archive.large_file_threshold) == (3, 9)
+    assert archive._zstd_levels_for_size(archive.huge_file_threshold) == (3,)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "adaptive.bin")
+        with open(path, "wb") as f:
+            f.write(b"A" * 4096)
+
+        archive.verify_during_encode_limit = 0
+        result = archive.encode_file(path)
+        restored, metadata = archive.decode_archive(result.data)
+
+        assert restored == b"A" * 4096
+        assert metadata["verified_during_encode"] is False
+
+
 def test_batch_archive_uses_exact_codecs():
     batch = ExactBatchArchive()
 
@@ -586,6 +606,7 @@ def test_zstd_declared_output_larger_than_archive_size_rejected():
 if __name__ == "__main__":
     test_exact_archive_roundtrip()
     test_exact_batch_archive_roundtrip()
+    test_exact_archive_large_file_policy_is_adaptive()
     test_batch_archive_uses_exact_codecs()
     test_strict_trailing_bytes_rejected()
     test_legacy_hcx_rejects_invalid_header_fields()

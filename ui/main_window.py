@@ -59,6 +59,16 @@ class WorkerThread(QThread):
             self.error.emit("No images found in the selected folder.")
             return
 
+        file_sizes = {
+            filename: os.path.getsize(os.path.join(self.folder_path, filename))
+            for filename in files
+        }
+        max_file_size = max(file_sizes.values()) if file_sizes else 0
+        if max_file_size >= self.archive.large_file_threshold:
+            max_workers = 1
+        else:
+            max_workers = min(4, max(1, os.cpu_count() or 1))
+
         total = len(files)
         processed_count = 0
         last_emit_time = 0
@@ -74,6 +84,15 @@ class WorkerThread(QThread):
             output_path = os.path.join(output_dir, output_filename)
 
             try:
+                with QMutexLocker(self.mutex):
+                    current_progress = int(processed_count / total * 100)
+                    size_mb = file_sizes.get(filename, 0) / (1024 * 1024)
+                    if file_sizes.get(filename, 0) >= self.archive.large_file_threshold:
+                        message = f"Archiving large file: {filename} ({size_mb:.1f} MB, adaptive exact profile)"
+                    else:
+                        message = f"Archiving: {filename} ({size_mb:.1f} MB)"
+                    self.progress.emit(current_progress, message)
+
                 result = self.archive.encode_file(input_path)
                 output_path = ExactArchive._write_output_file(output_dir, output_filename, result.data)
 
@@ -109,7 +128,7 @@ class WorkerThread(QThread):
                         last_emit_time = current_time
                 return None
 
-        with ThreadPoolExecutor() as executor:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
             task_results = list(executor.map(process_file, files))
 
         results = [r for r in task_results if r is not None]

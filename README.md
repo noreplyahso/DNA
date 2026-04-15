@@ -1,6 +1,6 @@
 # DNA Compressor Pro v1.0
 
-DNA Compressor Pro is a desktop image compression tool built around a custom `HCX` container. The primary mode is now `Archive Exact (Best Size)`, which restores the original image file byte-for-byte while selecting the smallest verified codec candidate.
+DNA Compressor Pro is a desktop image compression tool built around a custom `HCX` container. The primary mode is now `Archive Exact (Best Size)`, which restores the original image file byte-for-byte while selecting the smallest practical codec candidate.
 
 ## Project Structure
 ```text
@@ -26,7 +26,7 @@ DNACompressorPro/
 ```
 
 ## Core Behavior
-- `Archive Exact (Best Size)`: stores original file bytes in HCX v4 using the smallest verified codec candidate.
+- `Archive Exact (Best Size)`: stores original file bytes in HCX v4 using the smallest practical codec candidate. Small files use exhaustive verification; large files use an adaptive policy to avoid multi-hour encode times.
 - `LOSSLESS`: stores the raw image bytes in a Zstandard frame.
 - `DNA_LOSSY`: median-filters the image and stores only the structure channel.
 - `DNA_LOSSLESS`: stores both the structure channel and the residual channel for exact reconstruction.
@@ -42,6 +42,8 @@ DNACompressorPro/
 - `TIFF_STRIP_SPLIT_ZSTD`: splits uncompressed TIFF strip data from the exact file frame and compresses both streams separately.
 - `JPEG_SCAN_SPLIT_ZSTD`: splits JPEG entropy-coded scan data from the exact marker/metadata frame and compresses both streams separately.
 - `HCXBATCH`: stores multiple files in one byte-exact folder pack, preserves relative paths, and can use a shared Zstandard dictionary.
+
+For large files, HCX4 automatically skips Python-level RLE/BMP/split transforms and high Zstandard levels that are unlikely to repay their runtime. Files >= 1 GiB use Zstandard level 3 only, preserving byte-exact restoration while keeping encode time practical.
 
 ## Supported Formats
 - Input images: `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`

@@ -16,6 +16,7 @@ HCXB_VERSION = 1
 MAX_RESTORED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_BATCH_FILES = 1_000_000
+MIB = 1024 * 1024
 HEADER_STRUCT = struct.Struct("<4sIIQQ32s")
 BATCH_HEADER_STRUCT = struct.Struct("<4sIIQ")
 BMP_PAYLOAD_STRUCT = struct.Struct("<IIIII")
@@ -117,6 +118,13 @@ class ExactArchive:
     """
 
     zstd_levels = (3, 9, 19, 22)
+    medium_file_threshold = 128 * MIB
+    large_file_threshold = 512 * MIB
+    huge_file_threshold = 1024 * MIB
+    verify_during_encode_limit = 64 * MIB
+    rle_max_input_bytes = 64 * MIB
+    structural_split_max_input_bytes = 256 * MIB
+    bmp_filter_max_pixel_bytes = 128 * MIB
 
     @staticmethod
     def is_archive(data: bytes) -> bool:
@@ -204,27 +212,30 @@ class ExactArchive:
         best_data = None
         best_metadata = None
         best_size = None
+        verify_candidates = len(file_bytes) <= self.verify_during_encode_limit
 
         for candidate in self._generate_candidates(file_bytes, filename):
-            try:
-                restored = self._decode_candidate(
-                    candidate.codec_id,
-                    candidate.payload,
-                    candidate.params,
-                    expected_size=len(file_bytes),
-                )
-            except Exception:
-                continue
-            if restored != file_bytes:
-                continue
+            if verify_candidates:
+                try:
+                    restored = self._decode_candidate(
+                        candidate.codec_id,
+                        candidate.payload,
+                        candidate.params,
+                        expected_size=len(file_bytes),
+                    )
+                except Exception:
+                    continue
+                if restored != file_bytes:
+                    continue
 
             metadata = {
                 **base_metadata,
                 "codec_id": candidate.codec_id,
                 "codec_params": candidate.params,
                 "payload_size": len(candidate.payload),
+                "verified_during_encode": verify_candidates,
             }
-            packed = self._pack(metadata, candidate.payload, file_bytes)
+            packed = self._pack(metadata, candidate.payload, file_bytes, bytes.fromhex(base_metadata["sha256"]))
             if best_size is None or len(packed) < best_size:
                 best_data = packed
                 best_metadata = metadata
@@ -279,43 +290,57 @@ class ExactArchive:
         return output_path, metadata
 
     def _generate_candidates(self, file_bytes: bytes, filename: str) -> List[ArchiveCandidate]:
+        file_size = len(file_bytes)
         candidates = [ArchiveCandidate("STORE", file_bytes, {})]
 
-        for level in self.zstd_levels:
+        for level in self._zstd_levels_for_size(file_size):
             compressed = zstd.ZstdCompressor(level=level, threads=-1).compress(file_bytes)
             candidates.append(ArchiveCandidate("ZSTD_RAW", compressed, {"level": level}))
 
-        rle_candidate = self._encode_byte_rle(file_bytes)
-        if rle_candidate is not None:
-            candidates.append(rle_candidate)
+        if file_size <= self.rle_max_input_bytes:
+            rle_candidate = self._encode_byte_rle(file_bytes)
+            if rle_candidate is not None:
+                candidates.append(rle_candidate)
 
         candidates.extend(self._encode_bmp_filters(file_bytes, filename))
 
-        png_candidate = self._encode_png_idat_split(file_bytes, filename)
-        if png_candidate is not None:
-            candidates.append(png_candidate)
+        if file_size <= self.structural_split_max_input_bytes:
+            png_candidate = self._encode_png_idat_split(file_bytes, filename)
+            if png_candidate is not None:
+                candidates.append(png_candidate)
 
-        tiff_candidate = self._encode_tiff_strip_split(file_bytes, filename)
-        if tiff_candidate is not None:
-            candidates.append(tiff_candidate)
+            tiff_candidate = self._encode_tiff_strip_split(file_bytes, filename)
+            if tiff_candidate is not None:
+                candidates.append(tiff_candidate)
 
-        jpeg_candidate = self._encode_jpeg_scan_split(file_bytes, filename)
-        if jpeg_candidate is not None:
-            candidates.append(jpeg_candidate)
+            jpeg_candidate = self._encode_jpeg_scan_split(file_bytes, filename)
+            if jpeg_candidate is not None:
+                candidates.append(jpeg_candidate)
 
         return candidates
 
-    def _pack(self, metadata: Dict, payload: bytes, original_bytes: bytes) -> bytes:
+    def _zstd_levels_for_size(self, file_size: int) -> Tuple[int, ...]:
+        if file_size >= self.huge_file_threshold:
+            return (3,)
+        if file_size >= self.large_file_threshold:
+            return (3, 9)
+        if file_size >= self.medium_file_threshold:
+            return (3, 9, 19)
+        return self.zstd_levels
+
+    def _pack(self, metadata: Dict, payload: bytes, original_bytes: bytes, original_sha_digest: bytes = None) -> bytes:
         metadata_bytes = json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
         if len(metadata_bytes) > MAX_METADATA_BYTES:
             raise ValueError("HCX4 metadata is too large")
+        if original_sha_digest is None:
+            original_sha_digest = hashlib.sha256(original_bytes).digest()
         header = HEADER_STRUCT.pack(
             HCX4_MAGIC,
             HCX4_VERSION,
             len(metadata_bytes),
             len(payload),
             len(original_bytes),
-            hashlib.sha256(original_bytes).digest(),
+            original_sha_digest,
         )
         return header + metadata_bytes + payload
 
@@ -563,6 +588,8 @@ class ExactArchive:
         height_abs = abs(height)
         row_stride = ((width * bpp + 31) // 32) * 4
         pixel_size = row_stride * height_abs
+        if pixel_size > self.bmp_filter_max_pixel_bytes:
+            return []
         pixel_end = pixel_offset + pixel_size
         if pixel_offset >= len(file_bytes) or pixel_end > len(file_bytes):
             return []
