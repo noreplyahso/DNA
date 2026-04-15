@@ -195,8 +195,8 @@ def run_audit():
         img = np.ones((512, 512), dtype=np.uint8)
         data = encoder.encode(img, CompressionMode.LOSSLESS)
         data_mut = bytearray(data)
-        # Damage the zstd frame header (starting at offset 54 now)
-        data_mut[60] = 0xFF 
+        # Damage the zstd frame header (starting at offset 64 now)
+        data_mut[70] = 0xFF 
         return test_invalid_input(bytes(data_mut))
     runner.run_test("4.2", "ADVANCED CORRUPTION", "Mutated zstd frame header", "Detect & Reject", test_corruption_advanced)
 
@@ -238,7 +238,7 @@ def run_audit():
         h.width = 200
         # Re-checksum so it doesn't fail on checksum first (simulating malicious actor)
         # Note: In real life they'd need to re-verify but here we test reshape protection
-        malicious_data = h.pack() + data[54:]
+        malicious_data = h.pack() + data[64:]
         return test_invalid_input(malicious_data)
     runner.run_test("6.2", "REPLAY/TAMPER — Dimension Mismatch", "Header width=200 but data is 100x100", "Catch reshape error", test_header_tamper_dimensions)
 
@@ -257,6 +257,35 @@ def run_audit():
             return True, f"Operator: {operator_id}, TS: {header.timestamp}", ""
         return False, f"Operator: {header.operator_id}, TS: {header.timestamp}", "Audit Trail corruption"
     runner.run_test("6.6", "AUDIT TRAIL VERIFICATION", "operator_id='QA_AUDIT_USER'", "Match exactly in header", test_audit_trail)
+
+    # --- GROUP 8: REGRESSION & COMPATIBILITY ---
+    def test_format_preservation():
+        # Create a temporary BMP
+        tmp_bmp = "test_audit_input.bmp"
+        img = np.random.randint(0, 256, (100, 100), dtype=np.uint8)
+        cv2.imwrite(tmp_bmp, img)
+        
+        try:
+            # Encode with BMP extension
+            data = encoder.encode(img, CompressionMode.LOSSLESS, original_ext=".bmp")
+            header = HCXHeader.unpack(data)
+            
+            # Verify extension in header
+            ext = header.original_ext.decode('ascii').rstrip('\x00')
+            if ext != ".bmp":
+                return False, f"Stored extension: {ext}", "Extension mismatch in header"
+            
+            # Simulated extraction naming
+            out_name = "test_extracted" + ext
+            if out_name != "test_extracted.bmp":
+                return False, f"Generated name: {out_name}", "Filename construction failed"
+                
+            return True, "Extension preserved: .bmp", ""
+        finally:
+            if os.path.exists(tmp_bmp):
+                os.remove(tmp_bmp)
+                
+    runner.run_test("8.2", "FORMAT PRESERVATION", ".bmp input", "Restore as .bmp", test_format_preservation)
 
     # --- GROUP 9: COMPLIANCE ---
     def test_logging_presence():

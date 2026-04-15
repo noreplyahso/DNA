@@ -24,7 +24,7 @@ logger = logging.getLogger("DNACompressor")
 # ============================================================
 
 MAGIC = b"HCX1"
-VERSION = 1
+VERSION = 2
 
 class CompressionMode(IntEnum):
     LOSSLESS = 0       
@@ -57,12 +57,15 @@ class HCXHeader:
     noise_size: int = 0
     timestamp: int = 0         # Audit: Unix timestamp
     operator_id: bytes = b""    # Audit: Max 16 chars
+    original_ext: bytes = b""   # Metadata: Max 10 chars (e.g. .bmp, .tiff)
     
     def pack(self) -> bytes:
         # Pad operator_id to 16 bytes
         op_id = self.operator_id[:16].ljust(16, b'\x00')
+        # Pad original_ext to 10 bytes
+        ext = self.original_ext[:10].ljust(10, b'\x00')
         return struct.pack(
-            '<4sBBBIIBBBIIIQ16s',
+            '<4sBBBIIBBBIIIQ16s10s',
             self.magic,
             self.version,
             self.mode,
@@ -76,17 +79,18 @@ class HCXHeader:
             self.structure_size,
             self.noise_size,
             self.timestamp,
-            op_id
+            op_id,
+            ext
         )
     
     @classmethod
     def unpack(cls, data: bytes) -> 'HCXHeader':
-        # Header size is now 54 bytes
-        if len(data) < 54:
-            raise ValueError(f"Invalid HCX data: header too short ({len(data)}/54 bytes)")
+        # Header size is now 64 bytes
+        if len(data) < 64:
+            raise ValueError(f"Invalid HCX data: header too short ({len(data)}/64 bytes)")
             
         try:
-            fields = struct.unpack('<4sBBBIIBBBIIIQ16s', data[:54])
+            fields = struct.unpack('<4sBBBIIBBBIIIQ16s10s', data[:64])
         except struct.error as e:
             raise ValueError(f"Corrupt HCX header: {e}")
 
@@ -105,10 +109,14 @@ class HCXHeader:
         h.noise_size = fields[11]
         h.timestamp = fields[12]
         h.operator_id = fields[13].rstrip(b'\x00')
+        h.original_ext = fields[14].rstrip(b'\x00')
         
         # Validation
         if h.magic != MAGIC:
             raise ValueError(f"Invalid HCX magic: {h.magic.hex()} (expected {MAGIC.hex()})")
+        
+        if h.version > VERSION:
+            logger.warning(f"File version {h.version} is higher than engine version {VERSION}")
         
         if h.width == 0 or h.height == 0 or h.width > 20000 or h.height > 20000:
             raise ValueError(f"Invalid image dimensions in HCX header: {h.width}x{h.height}")
@@ -151,7 +159,7 @@ class DNAEncoder:
             return PixelFormat.MONO12
         raise ValueError(f"Unsupported image format: dtype={image.dtype}")
 
-    def encode(self, image: np.ndarray, mode: CompressionMode, operator_id: str = "SYS_001") -> bytes:
+    def encode(self, image: np.ndarray, mode: CompressionMode, operator_id: str = "SYS_001", original_ext: str = ".png") -> bytes:
         # Create a new compressor for each task to ensure thread-safety
         compressor = zstd.ZstdCompressor(level=self.zstd_level)
         
@@ -161,6 +169,7 @@ class DNAEncoder:
         checksum = self._checksum(image)
         timestamp = int(time.time())
         op_id_bytes = operator_id.encode('ascii', 'ignore')[:16]
+        ext_bytes = original_ext.encode('ascii', 'ignore')[:10]
 
         if mode == CompressionMode.LOSSLESS:
             # Global Lossless: directly compress the pixel stream
@@ -169,7 +178,7 @@ class DNAEncoder:
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=0, zstd_level=self.zstd_level,
                 checksum=checksum, structure_size=len(payload), noise_size=0,
-                timestamp=timestamp, operator_id=op_id_bytes
+                timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
             )
             return header.pack() + payload
 
@@ -182,7 +191,7 @@ class DNAEncoder:
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
                 checksum=struct_checksum, structure_size=len(payload), noise_size=0,
-                timestamp=timestamp, operator_id=op_id_bytes
+                timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
             )
             return header.pack() + payload
 
@@ -196,7 +205,7 @@ class DNAEncoder:
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
                 checksum=checksum, structure_size=len(struct_compressed), noise_size=len(noise_compressed),
-                timestamp=timestamp, operator_id=op_id_bytes
+                timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
             )
             return header.pack() + struct_compressed + noise_compressed
         
@@ -207,7 +216,7 @@ class DNAEncoder:
         decompressor = zstd.ZstdDecompressor()
         
         header = HCXHeader.unpack(data)
-        offset = 54 # Updated header offset
+        offset = 64 # Updated header offset v1.2
         h, w, ch = header.height, header.width, header.channels
         dtype = np.uint16 if header.pixel_format == PixelFormat.MONO12 else np.uint8
         

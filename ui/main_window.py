@@ -64,7 +64,8 @@ class WorkerThread(QThread):
 
             try:
                 img = self.encoder.read_image(input_path)
-                compressed_data = self.encoder.encode(img, self.mode)
+                ext = os.path.splitext(filename)[1] # Get original extension (e.g. .bmp)
+                compressed_data = self.encoder.encode(img, self.mode, original_ext=ext)
                 
                 with open(output_path, 'wb') as f:
                     f.write(compressed_data)
@@ -124,7 +125,8 @@ class WorkerThread(QThread):
                     data = f.read()
                 
                 img, header = self.encoder.decode(data)
-                output_filename = os.path.splitext(filename)[0] + ".png"
+                orig_ext = header.original_ext.decode('ascii', 'ignore')
+                output_filename = os.path.splitext(filename)[0] + orig_ext
                 output_path = os.path.join(output_dir, output_filename)
                 
                 self.encoder.write_image(output_path, img)
