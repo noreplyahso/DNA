@@ -18,6 +18,69 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger("DNACompressor")
+MAX_DECODE_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def _zstd_decompress_unknown_size_exact(decompressor, data: bytes, expected_size: int) -> bytes:
+    obj = decompressor.decompressobj()
+    chunks = []
+    total = 0
+
+    for offset in range(len(data)):
+        try:
+            chunk = obj.decompress(data[offset:offset + 1])
+        except zstd.ZstdError as e:
+            raise ValueError(f"Invalid Zstd frame: {e}") from e
+        if chunk:
+            total += len(chunk)
+            if total > expected_size:
+                raise ValueError(f"Zstd frame output exceeds expected size: {expected_size}")
+            chunks.append(chunk)
+        if obj.unconsumed_tail:
+            raise ValueError("Zstd frame has unconsumed compressed data")
+        if obj.eof:
+            if obj.unused_data or offset + 1 != len(data):
+                raise ValueError("Zstd frame has trailing compressed data")
+            break
+
+    if not obj.eof:
+        raise ValueError("Truncated Zstd frame")
+    return b"".join(chunks)
+
+
+def _zstd_decompress_exact(data: bytes, expected_size: int = None) -> bytes:
+    """Decompress exactly one Zstd frame and reject trailing data."""
+    if expected_size is not None and expected_size > MAX_DECODE_BYTES:
+        raise ValueError(f"Expected decompressed size exceeds safety cap: {expected_size}")
+
+    decompressor = zstd.ZstdDecompressor()
+    if expected_size is None:
+        try:
+            return decompressor.decompress(data, allow_extra_data=False)
+        except zstd.ZstdError as e:
+            raise ValueError(f"Invalid Zstd frame: {e}") from e
+
+    try:
+        params = zstd.get_frame_parameters(data)
+    except zstd.ZstdError as e:
+        raise ValueError(f"Invalid Zstd frame: {e}") from e
+    if params.content_size not in (zstd.CONTENTSIZE_UNKNOWN, zstd.CONTENTSIZE_ERROR):
+        if params.content_size > expected_size:
+            raise ValueError(
+                f"Zstd frame output exceeds expected size: expected {expected_size}, frame declares {params.content_size}"
+            )
+        try:
+            result = decompressor.decompress(data, allow_extra_data=False)
+        except zstd.ZstdError as e:
+            raise ValueError(f"Invalid Zstd frame: {e}") from e
+        if len(result) > expected_size:
+            raise ValueError(f"Zstd frame output exceeds expected size: {expected_size}")
+    else:
+        result = _zstd_decompress_unknown_size_exact(decompressor, data, expected_size)
+
+    if len(result) != expected_size:
+        raise ValueError(f"Decompressed size mismatch: expected {expected_size}, got {len(result)}")
+    return result
 
 # ============================================================
 # CONSTANTS & ENUMS
@@ -128,6 +191,17 @@ class HCXHeader:
             
         if h.width * h.height > 100_000_000: # 100MP limit
             raise ValueError(f"Image resolution exceeds 100MP limit: {h.width}x{h.height}")
+
+        if h.mode not in {mode.value for mode in CompressionMode}:
+            raise ValueError(f"Invalid HCX compression mode: {h.mode}")
+        if h.pixel_format not in {fmt.value for fmt in PixelFormat}:
+            raise ValueError(f"Invalid HCX pixel format: {h.pixel_format}")
+        if h.pixel_format in (PixelFormat.MONO8, PixelFormat.MONO12) and h.channels != 1:
+            raise ValueError(f"Invalid HCX channel count for mono image: {h.channels}")
+        if h.pixel_format == PixelFormat.RGB8 and h.channels != 3:
+            raise ValueError(f"Invalid HCX channel count for RGB image: {h.channels}")
+        if h.pixel_format == PixelFormat.RGBA8 and h.channels != 4:
+            raise ValueError(f"Invalid HCX channel count for RGBA image: {h.channels}")
             
         return h
 
@@ -137,17 +211,24 @@ class HCXHeader:
 
 class DNAEncoder:
     def __init__(self, filter_size: int = 5, zstd_level: int = 9):
+        if filter_size <= 0 or filter_size % 2 == 0:
+            raise ValueError("filter_size must be a positive odd integer")
         self.filter_size = filter_size
         self.zstd_level = zstd_level
+
+    @staticmethod
+    def _dtype_modulus(dtype: np.dtype) -> int:
+        return 1 << (np.dtype(dtype).itemsize * 8)
 
     def _extract_structure(self, image: np.ndarray) -> np.ndarray:
         # cv2.medianBlur is significantly faster (~400x) than scipy.ndimage.median_filter
         return cv2.medianBlur(image, self.filter_size)
 
     def _compute_noise(self, image: np.ndarray, structure: np.ndarray) -> np.ndarray:
-        # Use modulo arithmetic to store difference in uint8 range [0, 255]
-        # (image - structure) % 256
-        return (image.astype(np.int16) - structure.astype(np.int16)) % 256
+        # Preserve the source bit depth so DNA lossless round-trips work for uint8 and uint16 data.
+        modulus = self._dtype_modulus(image.dtype)
+        noise = (image.astype(np.int64) - structure.astype(np.int64)) % modulus
+        return noise.astype(image.dtype)
 
     def _checksum(self, image: np.ndarray) -> int:
         return binascii.crc32(image.tobytes()) & 0xFFFFFFFF
@@ -166,7 +247,7 @@ class DNAEncoder:
         # Strategy 2: DNA
         struct = self._extract_structure(patch)
         noise = self._compute_noise(patch, struct)
-        s2_size = len(compressor.compress(struct.tobytes())) + len(compressor.compress(noise.astype(np.uint8).tobytes()))
+        s2_size = len(compressor.compress(struct.tobytes())) + len(compressor.compress(noise.tobytes()))
         
         return CompressionMode.DNA_LOSSLESS if s2_size < s1_size else CompressionMode.LOSSLESS
 
@@ -179,7 +260,8 @@ class DNAEncoder:
             elif image.ndim == 3 and image.shape[2] == 4:
                 return PixelFormat.RGBA8
         elif image.dtype == np.uint16:
-            return PixelFormat.MONO12
+            if image.ndim == 2:
+                return PixelFormat.MONO12
         raise ValueError(f"Unsupported image format: dtype={image.dtype}")
 
     def encode(self, image: np.ndarray, mode: CompressionMode, operator_id: str = "SYS_001", original_ext: str = ".png", ultra: bool = False) -> bytes:
@@ -229,7 +311,7 @@ class DNAEncoder:
             structure = self._extract_structure(image)
             noise = self._compute_noise(image, structure)
             struct_compressed = compressor.compress(structure.tobytes())
-            noise_compressed = compressor.compress(noise.astype(np.uint8).tobytes())
+            noise_compressed = compressor.compress(noise.tobytes())
             header = HCXHeader(
                 version=VERSION, mode=mode, pixel_format=pixel_fmt, flags=flags,
                 width=w, height=h, channels=channels, filter_size=self.filter_size,
@@ -242,9 +324,6 @@ class DNAEncoder:
         raise ValueError("Invalid compression mode")
 
     def decode(self, data: bytes) -> Tuple[np.ndarray, HCXHeader]:
-        # Create a new decompressor for each task to ensure thread-safety
-        decompressor = zstd.ZstdDecompressor()
-        
         header = HCXHeader.unpack(data)
         offset = 64 # Updated header offset v1.2
         h, w, ch = header.height, header.width, header.channels
@@ -256,25 +335,33 @@ class DNAEncoder:
         else:
             shape = (h, w, ch)
 
+        expected_raw_size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+
         try:
             if header.mode == CompressionMode.LOSSLESS:
-                raw = decompressor.decompress(data[offset:])
+                if header.noise_size != 0 or header.structure_size != len(data) - offset:
+                    raise ValueError("Invalid HCX lossless payload sizes")
+                raw = _zstd_decompress_exact(data[offset:], expected_raw_size)
                 image = np.frombuffer(raw, dtype=dtype).reshape(shape)
             
             elif header.mode == CompressionMode.DNA_LOSSY:
-                raw = decompressor.decompress(data[offset:offset + header.structure_size])
+                if header.noise_size != 0 or offset + header.structure_size != len(data):
+                    raise ValueError("Invalid HCX lossy payload sizes")
+                raw = _zstd_decompress_exact(data[offset:offset + header.structure_size], expected_raw_size)
                 image = np.frombuffer(raw, dtype=dtype).reshape(shape)
             
             elif header.mode == CompressionMode.DNA_LOSSLESS:
-                struct_raw = decompressor.decompress(data[offset:offset + header.structure_size])
+                if offset + header.structure_size + header.noise_size != len(data):
+                    raise ValueError("Invalid HCX DNA lossless payload sizes")
+                struct_raw = _zstd_decompress_exact(data[offset:offset + header.structure_size], expected_raw_size)
                 structure = np.frombuffer(struct_raw, dtype=dtype).reshape(shape)
                 
                 noise_offset = offset + header.structure_size
-                noise_raw = decompressor.decompress(data[noise_offset:noise_offset + header.noise_size])
-                # Reconstruct using modulo arithmetic: (structure + noise) % 256
-                noise_u8 = np.frombuffer(noise_raw, dtype=np.uint8).reshape(shape)
+                noise_raw = _zstd_decompress_exact(data[noise_offset:noise_offset + header.noise_size], expected_raw_size)
+                noise = np.frombuffer(noise_raw, dtype=dtype).reshape(shape)
                 
-                recon = (structure.astype(np.uint16) + noise_u8.astype(np.uint16)) % 256
+                modulus = self._dtype_modulus(dtype)
+                recon = (structure.astype(np.uint32) + noise.astype(np.uint32)) % modulus
                 image = recon.astype(dtype)
             else:
                 raise ValueError(f"Unknown compression mode: {header.mode}")
@@ -305,4 +392,5 @@ class DNAEncoder:
 
     @staticmethod
     def write_image(path: str, image: np.ndarray):
-        cv2.imwrite(path, image)
+        if not cv2.imwrite(path, image):
+            raise ValueError(f"Could not write image: {path}")

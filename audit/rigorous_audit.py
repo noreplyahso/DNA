@@ -5,6 +5,7 @@ import time
 import binascii
 import struct
 import shutil
+import tempfile
 import concurrent.futures
 import cv2
 import psutil
@@ -13,6 +14,7 @@ import psutil
 sys.path.append(os.getcwd())
 
 from core.encoder import DNAEncoder, CompressionMode, PixelFormat, HCXHeader, MAGIC
+from core.archive import ExactArchive, ExactBatchArchive
 
 # ============================================================
 # UTILITIES
@@ -71,10 +73,10 @@ class AuditTestRunner:
             
             print(f"  Actual:   {actual}")
             if status:
-                print(f"  Status:   ✅ PASS")
+                print(f"  Status:   PASS")
                 self.passed += 1
             else:
-                print(f"  Status:   ❌ FAIL")
+                print(f"  Status:   FAIL")
                 print(f"  Note:     {note}")
                 self.failed += 1
                 # Categorize failure (simplified for now)
@@ -90,7 +92,7 @@ class AuditTestRunner:
             
         except Exception as e:
             print(f"  Actual:   CRASHED with {type(e).__name__}: {e}")
-            print(f"  Status:   ❌ FAIL")
+            print(f"  Status:   FAIL")
             print(f"  Note:     Unhandled exception in test runner logic.")
             self.failed += 1
             self.critical += 1
@@ -149,21 +151,21 @@ def run_audit():
 
     # --- GROUP 1: CORRECTNESS ---
     black_img = np.zeros((1080, 1920), dtype=np.uint8)
-    runner.run_test("1.1", "LOSSLESS ROUND-TRIP — Black", "All zeros", "Pixel-perfect", test_roundtrip, black_img, CompressionMode.LOSSLESS)
+    runner.run_test("1.1", "LOSSLESS ROUND-TRIP - Black", "All zeros", "Pixel-perfect", test_roundtrip, black_img, CompressionMode.LOSSLESS)
     
     white_img = np.ones((1080, 1920), dtype=np.uint8) * 255
-    runner.run_test("1.1", "LOSSLESS ROUND-TRIP — White", "All 255s", "Pixel-perfect", test_roundtrip, white_img, CompressionMode.LOSSLESS)
+    runner.run_test("1.1", "LOSSLESS ROUND-TRIP - White", "All 255s", "Pixel-perfect", test_roundtrip, white_img, CompressionMode.LOSSLESS)
     
     checker_img = np.zeros((1080, 1920), dtype=np.uint8)
     checker_img[1::2, ::2] = 255
     checker_img[::2, 1::2] = 255
-    runner.run_test("1.1", "LOSSLESS ROUND-TRIP — Checkerboard", "0 and 255 alternating", "Pixel-perfect", test_roundtrip, checker_img, CompressionMode.LOSSLESS)
+    runner.run_test("1.1", "LOSSLESS ROUND-TRIP - Checkerboard", "0 and 255 alternating", "Pixel-perfect", test_roundtrip, checker_img, CompressionMode.LOSSLESS)
 
     grad_img = np.tile(np.linspace(0, 255, 1920, dtype=np.uint8), (1080, 1))
-    runner.run_test("1.1", "LOSSLESS ROUND-TRIP — Gradient", "Smooth 0->255", "Pixel-perfect", test_roundtrip, grad_img, CompressionMode.LOSSLESS)
+    runner.run_test("1.1", "LOSSLESS ROUND-TRIP - Gradient", "Smooth 0->255", "Pixel-perfect", test_roundtrip, grad_img, CompressionMode.LOSSLESS)
 
     noise_img = np.random.randint(0, 256, (1080, 1920), dtype=np.uint8)
-    runner.run_test("1.2", "DNA_LOSSLESS ROUND-TRIP — Noise", "Random 0-255 (Max Entropy)", "Pixel-perfect", test_roundtrip, noise_img, CompressionMode.DNA_LOSSLESS)
+    runner.run_test("1.2", "DNA_LOSSLESS ROUND-TRIP - Noise", "Random 0-255 (Max Entropy)", "Pixel-perfect", test_roundtrip, noise_img, CompressionMode.DNA_LOSSLESS)
     
     pill_img = generate_pill_image()
     runner.run_test("1.3", "DNA_LOSSY QUALITY", "Synthetic Industrial Pill Image (10MP)", "PSNR > 30 dB", test_roundtrip, pill_img, CompressionMode.DNA_LOSSY)
@@ -184,11 +186,12 @@ def run_audit():
     # --- GROUP 3: DATA TYPES ---
     mono12_img = np.random.randint(0, 4096, (512, 512), dtype=np.uint16)
     runner.run_test("3.2", "MONO12 uint16", "Random 12-bit Basler data", "Pixel-perfect", test_roundtrip, mono12_img, CompressionMode.LOSSLESS)
+    runner.run_test("3.2", "MONO12 uint16 DNA_LOSSLESS", "Random 12-bit Basler data", "Pixel-perfect", test_roundtrip, mono12_img, CompressionMode.DNA_LOSSLESS)
     
     rgb_img = np.random.randint(0, 256, (512, 512, 3), dtype=np.uint8)
     runner.run_test("3.3", "RGB8 uint8", "512x512x3", "Pixel-perfect", test_roundtrip, rgb_img, CompressionMode.LOSSLESS)
     
-    runner.run_test("3.4", "WRONG DTYPE — int32", "int32 array", "Reject strictly", test_invalid_input, np.zeros((100, 100), dtype=np.int32), CompressionMode.LOSSLESS)
+    runner.run_test("3.4", "WRONG DTYPE - int32", "int32 array", "Reject strictly", test_invalid_input, np.zeros((100, 100), dtype=np.int32), CompressionMode.LOSSLESS)
     
     # --- GROUP 4: FILE I/O & CORRUPTION ---
     def test_corruption_advanced():
@@ -240,7 +243,7 @@ def run_audit():
         # Note: In real life they'd need to re-verify but here we test reshape protection
         malicious_data = h.pack() + data[64:]
         return test_invalid_input(malicious_data)
-    runner.run_test("6.2", "REPLAY/TAMPER — Dimension Mismatch", "Header width=200 but data is 100x100", "Catch reshape error", test_header_tamper_dimensions)
+    runner.run_test("6.2", "REPLAY/TAMPER - Dimension Mismatch", "Header width=200 but data is 100x100", "Catch reshape error", test_header_tamper_dimensions)
 
     def test_audit_trail():
         operator_id = "QA_AUDIT_USER"
@@ -287,6 +290,54 @@ def run_audit():
                 
     runner.run_test("8.2", "FORMAT PRESERVATION", ".bmp input", "Restore as .bmp", test_format_preservation)
 
+    def test_exact_archive_roundtrip():
+        archive = ExactArchive()
+        with tempfile.TemporaryDirectory() as tmp:
+            img = np.zeros((128, 160, 3), dtype=np.uint8)
+            cv2.rectangle(img, (20, 20), (140, 108), (20, 180, 80), -1)
+            path = os.path.join(tmp, "exact.bmp")
+            if not cv2.imwrite(path, img):
+                return False, "Could not write BMP sample", "OpenCV write failed"
+
+            with open(path, "rb") as f:
+                original = f.read()
+            encoded = archive.encode_file(path)
+            restored, metadata = archive.decode_archive(encoded.data)
+            if restored != original:
+                return False, "Byte mismatch", "HCX4 did not restore original file bytes"
+            if metadata.get("original_ext") != ".bmp":
+                return False, f"Extension: {metadata.get('original_ext')}", "HCX4 metadata extension mismatch"
+            return True, f"Codec: {metadata.get('codec_id')}, bytes exact", ""
+
+    runner.run_test("8.4", "HCX4 EXACT ARCHIVE", ".bmp file bytes", "Byte-for-byte restore", test_exact_archive_roundtrip)
+
+    def test_exact_batch_relative_paths():
+        batch = ExactBatchArchive()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            expected = {}
+            for folder, value in (("a", 30), ("b", 190)):
+                subdir = os.path.join(tmp, folder)
+                os.makedirs(subdir, exist_ok=True)
+                path = os.path.join(subdir, "same.png")
+                img = np.full((32, 32, 3), value, dtype=np.uint8)
+                if not cv2.imwrite(path, img):
+                    return False, "Could not write PNG sample", "OpenCV write failed"
+                paths.append(path)
+                with open(path, "rb") as f:
+                    expected[f"{folder}/same.png"] = f.read()
+
+            encoded = batch.encode_files(paths, root_dir=tmp)
+            restored, metadata = batch.decode_archive(encoded.data)
+            restored_map = {name: data for name, data in restored}
+            if restored_map != expected:
+                return False, "Relative path or byte mismatch", "HCXB did not preserve nested duplicate filenames"
+            if {item["filename"] for item in metadata["files"]} != set(expected):
+                return False, "Metadata path mismatch", "HCXB metadata did not preserve relative paths"
+            return True, f"{len(restored)} files, relative paths preserved", ""
+
+    runner.run_test("8.5", "HCXB BATCH RELATIVE PATHS", "two same-name files in subfolders", "Exact restore with paths", test_exact_batch_relative_paths)
+
     def test_ultra_ratio():
         # Using the pill image which is large and compressible
         img = generate_pill_image()
@@ -311,10 +362,10 @@ def run_audit():
     runner.run_test("9.3", "LOGGING SYSTEM CHECK", "Check for active loggers", "Must be initialized", test_logging_presence)
 
     # --- FINAL VERDICT ---
-    print("\n" + "═" * 55)
-    verdict = "DEPLOY ✅" if runner.critical == 0 and runner.major == 0 else "KHÔNG DEPLOY ❌"
+    print("\n" + "=" * 55)
+    verdict = "DEPLOY" if runner.critical == 0 and runner.major == 0 else "KHONG DEPLOY"
     print(f"VERDICT: {verdict}")
-    print("═" * 55)
+    print("=" * 55)
     print(f"Total:    {runner.total} tests")
     print(f"Passed:   {runner.passed}")
     print(f"Failed:   {runner.failed}")

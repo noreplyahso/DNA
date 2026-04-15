@@ -3,18 +3,22 @@ import threading
 import time
 
 def test_concurrency():
-    print("Testing ZstdDecompressor concurrency...")
-    data = zstd.ZstdCompressor().compress(b"test data" * 1000)
-    decompressor = zstd.ZstdDecompressor()
+    print("Testing thread-local ZstdDecompressor concurrency...")
+    payload = b"test data" * 1000
+    data = zstd.ZstdCompressor().compress(payload)
     
     errors = []
+    errors_lock = threading.Lock()
     
     def task():
+        decompressor = zstd.ZstdDecompressor()
         try:
             for _ in range(50):
-                decompressor.decompress(data)
+                if decompressor.decompress(data) != payload:
+                    raise ValueError("Round-trip mismatch")
         except Exception as e:
-            errors.append(str(e))
+            with errors_lock:
+                errors.append(str(e))
             
     threads = [threading.Thread(target=task) for _ in range(10)]
     for t in threads: t.start()
