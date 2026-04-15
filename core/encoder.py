@@ -24,7 +24,7 @@ logger = logging.getLogger("DNACompressor")
 # ============================================================
 
 MAGIC = b"HCX1"
-VERSION = 2
+VERSION = 3
 
 class CompressionMode(IntEnum):
     LOSSLESS = 0       
@@ -57,24 +57,27 @@ class HCXHeader:
     noise_size: int = 0
     timestamp: int = 0         # Audit: Unix timestamp
     operator_id: bytes = b""    # Audit: Max 16 chars
-    original_ext: bytes = b""   # Metadata: Max 10 chars (e.g. .bmp, .tiff)
+    original_ext: bytes = b""   # Metadata: Max 8 chars
+    flags: int = 0             # 0: Standard, 1: Adaptive Winner
     
     def pack(self) -> bytes:
         # Pad operator_id to 16 bytes
         op_id = self.operator_id[:16].ljust(16, b'\x00')
-        # Pad original_ext to 10 bytes
-        ext = self.original_ext[:10].ljust(10, b'\x00')
+        # Pad original_ext to 8 bytes
+        ext = self.original_ext[:8].ljust(8, b'\x00')
         return struct.pack(
-            '<4sBBBIIBBBIIIQ16s10s',
+            '<4sBBBBIIBBBBIIIQ16s8s',
             self.magic,
             self.version,
             self.mode,
             self.pixel_format,
+            self.flags,
             self.width,
             self.height,
             self.channels,
             self.filter_size,
             self.zstd_level,
+            0, # Padding
             self.checksum,
             self.structure_size,
             self.noise_size,
@@ -85,12 +88,12 @@ class HCXHeader:
     
     @classmethod
     def unpack(cls, data: bytes) -> 'HCXHeader':
-        # Header size is now 64 bytes
+        # Header size is 64 bytes
         if len(data) < 64:
             raise ValueError(f"Invalid HCX data: header too short ({len(data)}/64 bytes)")
             
         try:
-            fields = struct.unpack('<4sBBBIIBBBIIIQ16s10s', data[:64])
+            fields = struct.unpack('<4sBBBBIIBBBBIIIQ16s8s', data[:64])
         except struct.error as e:
             raise ValueError(f"Corrupt HCX header: {e}")
 
@@ -99,17 +102,19 @@ class HCXHeader:
         h.version = fields[1]
         h.mode = fields[2]
         h.pixel_format = fields[3]
-        h.width = fields[4]
-        h.height = fields[5]
-        h.channels = fields[6]
-        h.filter_size = fields[7]
-        h.zstd_level = fields[8]
-        h.checksum = fields[9]
-        h.structure_size = fields[10]
-        h.noise_size = fields[11]
-        h.timestamp = fields[12]
-        h.operator_id = fields[13].rstrip(b'\x00')
-        h.original_ext = fields[14].rstrip(b'\x00')
+        h.flags = fields[4]
+        h.width = fields[5]
+        h.height = fields[6]
+        h.channels = fields[7]
+        h.filter_size = fields[8]
+        h.zstd_level = fields[9]
+        # fields[10] is padding
+        h.checksum = fields[11]
+        h.structure_size = fields[12]
+        h.noise_size = fields[13]
+        h.timestamp = fields[14]
+        h.operator_id = fields[15].rstrip(b'\x00')
+        h.original_ext = fields[16].rstrip(b'\x00')
         
         # Validation
         if h.magic != MAGIC:
@@ -147,6 +152,24 @@ class DNAEncoder:
     def _checksum(self, image: np.ndarray) -> int:
         return binascii.crc32(image.tobytes()) & 0xFFFFFFFF
 
+    def _choose_best_strategy(self, image: np.ndarray, zstd_lvl: int) -> CompressionMode:
+        """Benchmarks a 256x256 center patch to pick the best lossless strategy."""
+        h, w = image.shape[:2]
+        ph, pw = min(h, 256), min(w, 256)
+        patch = image[h//2 - ph//2 : h//2 + ph//2, w//2 - pw//2 : w//2 + pw//2]
+        
+        compressor = zstd.ZstdCompressor(level=zstd_lvl)
+        
+        # Strategy 1: Standard
+        s1_size = len(compressor.compress(patch.tobytes()))
+        
+        # Strategy 2: DNA
+        struct = self._extract_structure(patch)
+        noise = self._compute_noise(patch, struct)
+        s2_size = len(compressor.compress(struct.tobytes())) + len(compressor.compress(noise.astype(np.uint8).tobytes()))
+        
+        return CompressionMode.DNA_LOSSLESS if s2_size < s1_size else CompressionMode.LOSSLESS
+
     def _detect_pixel_format(self, image: np.ndarray) -> PixelFormat:
         if image.dtype == np.uint8:
             if image.ndim == 2:
@@ -159,9 +182,10 @@ class DNAEncoder:
             return PixelFormat.MONO12
         raise ValueError(f"Unsupported image format: dtype={image.dtype}")
 
-    def encode(self, image: np.ndarray, mode: CompressionMode, operator_id: str = "SYS_001", original_ext: str = ".png") -> bytes:
-        # Create a new compressor for each task to ensure thread-safety
-        compressor = zstd.ZstdCompressor(level=self.zstd_level)
+    def encode(self, image: np.ndarray, mode: CompressionMode, operator_id: str = "SYS_001", original_ext: str = ".png", ultra: bool = False) -> bytes:
+        # For Ultra mode, we force level 22
+        zstd_lvl = 22 if ultra else self.zstd_level
+        compressor = zstd.ZstdCompressor(level=zstd_lvl, threads=-1) # Use multi-threading
         
         h, w = image.shape[:2]
         channels = 1 if image.ndim == 2 else image.shape[2]
@@ -169,14 +193,20 @@ class DNAEncoder:
         checksum = self._checksum(image)
         timestamp = int(time.time())
         op_id_bytes = operator_id.encode('ascii', 'ignore')[:16]
-        ext_bytes = original_ext.encode('ascii', 'ignore')[:10]
+        ext_bytes = original_ext.encode('ascii', 'ignore')[:8]
 
-        if mode == CompressionMode.LOSSLESS:
-            # Global Lossless: directly compress the pixel stream
+        # Adaptive Strategy Selection for Lossless
+        effective_mode = mode
+        flags = 0
+        if ultra and mode == CompressionMode.DNA_LOSSLESS:
+            effective_mode = self._choose_best_strategy(image, zstd_lvl)
+            flags = 1 if effective_mode == CompressionMode.DNA_LOSSLESS else 0
+
+        if effective_mode == CompressionMode.LOSSLESS:
             payload = compressor.compress(image.tobytes())
             header = HCXHeader(
-                mode=mode, pixel_format=pixel_fmt, width=w, height=h,
-                channels=channels, filter_size=0, zstd_level=self.zstd_level,
+                version=VERSION, mode=effective_mode, pixel_format=pixel_fmt, flags=flags,
+                width=w, height=h, channels=channels, filter_size=0, zstd_level=zstd_lvl,
                 checksum=checksum, structure_size=len(payload), noise_size=0,
                 timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
             )
@@ -188,10 +218,10 @@ class DNAEncoder:
             # For lossy, checksum should be of the saved structure to allow verification
             struct_checksum = self._checksum(structure)
             header = HCXHeader(
-                mode=mode, pixel_format=pixel_fmt, width=w, height=h,
-                channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
-                checksum=struct_checksum, structure_size=len(payload), noise_size=0,
-                timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
+                version=VERSION, mode=mode, pixel_format=pixel_fmt, flags=flags,
+                width=w, height=h, channels=channels, filter_size=self.filter_size, 
+                zstd_level=zstd_lvl, checksum=struct_checksum, structure_size=len(payload), 
+                noise_size=0, timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
             )
             return header.pack() + payload
 
@@ -199,13 +229,13 @@ class DNAEncoder:
             structure = self._extract_structure(image)
             noise = self._compute_noise(image, structure)
             struct_compressed = compressor.compress(structure.tobytes())
-            # Noise is now in uint8 range thanks to modulo, so we use uint8 to save 50% space
             noise_compressed = compressor.compress(noise.astype(np.uint8).tobytes())
             header = HCXHeader(
-                mode=mode, pixel_format=pixel_fmt, width=w, height=h,
-                channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
-                checksum=checksum, structure_size=len(struct_compressed), noise_size=len(noise_compressed),
-                timestamp=timestamp, operator_id=op_id_bytes, original_ext=ext_bytes
+                version=VERSION, mode=mode, pixel_format=pixel_fmt, flags=flags,
+                width=w, height=h, channels=channels, filter_size=self.filter_size,
+                zstd_level=zstd_lvl, checksum=checksum, structure_size=len(struct_compressed), 
+                noise_size=len(noise_compressed), timestamp=timestamp, operator_id=op_id_bytes, 
+                original_ext=ext_bytes
             )
             return header.pack() + struct_compressed + noise_compressed
         

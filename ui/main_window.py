@@ -16,12 +16,13 @@ class WorkerThread(QThread):
     finished = Signal(dict)
     error = Signal(str)
 
-    def __init__(self, task_type, folder_path, output_path, mode=None):
+    def __init__(self, task_type, folder_path, output_path, mode=None, ultra=False):
         super().__init__()
         self.task_type = task_type
         self.folder_path = folder_path
         self.output_path = output_path
         self.mode = mode
+        self.ultra = ultra
         self.encoder = DNAEncoder()
         self.mutex = QMutex()
         self._is_cancelled = False
@@ -65,7 +66,7 @@ class WorkerThread(QThread):
             try:
                 img = self.encoder.read_image(input_path)
                 ext = os.path.splitext(filename)[1] # Get original extension (e.g. .bmp)
-                compressed_data = self.encoder.encode(img, self.mode, original_ext=ext)
+                compressed_data = self.encoder.encode(img, self.mode, original_ext=ext, ultra=self.ultra)
                 
                 with open(output_path, 'wb') as f:
                     f.write(compressed_data)
@@ -192,6 +193,14 @@ class MainWindow(QMainWindow):
         self.toolbar.addWidget(btn_extract)
         
         self.toolbar.addSeparator()
+
+        btn_ultra = QPushButton("🏆 Ultra Archive (Max)")
+        btn_ultra.setObjectName("ultraButton")
+        btn_ultra.setToolTip("Maximum compression (Zstd L22 + Adaptive). Slower but smallest size.")
+        btn_ultra.clicked.connect(lambda: self.start_task("compress", CompressionMode.DNA_LOSSLESS, ultra=True))
+        self.toolbar.addWidget(btn_ultra)
+        
+        self.toolbar.addSeparator()
         
         btn_view = QPushButton("Preview Comparison")
         btn_view.clicked.connect(self.show_preview)
@@ -265,7 +274,7 @@ class MainWindow(QMainWindow):
             self.output_label.setText(f"Output: {os.path.basename(folder)}...")
             self.output_label.setToolTip(folder)
 
-    def start_task(self, task_type, mode=None):
+    def start_task(self, task_type, mode=None, ultra=False):
         if not hasattr(self, 'current_folder'):
             QMessageBox.warning(self, "No Folder Selected", "Please select a folder first.")
             return
@@ -284,7 +293,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         
-        self.thread = WorkerThread(task_type, self.current_folder, output_path, mode)
+        self.thread = WorkerThread(task_type, self.current_folder, output_path, mode, ultra)
         self.thread.progress.connect(self.update_progress)
         self.thread.finished.connect(self.task_finished)
         self.thread.error.connect(self.task_error)

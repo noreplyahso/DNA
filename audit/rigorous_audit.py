@@ -287,6 +287,20 @@ def run_audit():
                 
     runner.run_test("8.2", "FORMAT PRESERVATION", ".bmp input", "Restore as .bmp", test_format_preservation)
 
+    def test_ultra_ratio():
+        # Using the pill image which is large and compressible
+        img = generate_pill_image()
+        data_std = encoder.encode(img, CompressionMode.LOSSLESS, ultra=False)
+        data_ultra = encoder.encode(img, CompressionMode.DNA_LOSSLESS, ultra=True)
+        
+        ratio_std = len(img.tobytes()) / len(data_std)
+        ratio_ultra = len(img.tobytes()) / len(data_ultra)
+        
+        if len(data_ultra) <= len(data_std):
+            return True, f"Std: {ratio_std:.2f}x, Ultra: {ratio_ultra:.2f}x", ""
+        return False, f"Ultra ({len(data_ultra)}) > Std ({len(data_std)})", "Ultra mode failed to optimize"
+    runner.run_test("8.3", "ULTRA RATIO BENCHMARK", "10MP Pill Image", "Ultra size <= Std size", test_ultra_ratio)
+
     # --- GROUP 9: COMPLIANCE ---
     def test_logging_presence():
         import logging
