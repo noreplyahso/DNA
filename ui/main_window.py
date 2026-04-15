@@ -1,9 +1,10 @@
 import os
+import time
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QTableWidget, QTableWidgetItem, QPushButton, 
                              QProgressBar, QLabel, QFileDialog, QToolBar, 
                              QStatusBar, QMessageBox, QAbstractItemView, QHeaderView)
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QMutex, QWaitCondition
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QMutex, QWaitCondition, QMutexLocker
 from concurrent.futures import ThreadPoolExecutor
 from core.encoder import DNAEncoder, CompressionMode
 from ui.preview_dialog import PreviewDialog
@@ -22,6 +23,8 @@ class WorkerThread(QThread):
         self.output_path = output_path
         self.mode = mode
         self.encoder = DNAEncoder()
+        self.mutex = QMutex()
+        self._is_cancelled = False
 
     def run(self):
         try:
@@ -34,7 +37,11 @@ class WorkerThread(QThread):
 
     def run_compression(self):
         output_dir = self.output_path
-        os.makedirs(output_dir, exist_ok=True)
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except Exception as e:
+            self.error.emit(f"Could not create output directory: {e}")
+            return
 
         files = [f for f in os.listdir(self.folder_path) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp'))]
         if not files:
@@ -44,9 +51,13 @@ class WorkerThread(QThread):
         total = len(files)
         results = []
         processed_count = 0
+        last_emit_time = 0
 
         def process_file(filename):
-            nonlocal processed_count
+            nonlocal processed_count, last_emit_time
+            if self._is_cancelled:
+                return None
+                
             input_path = os.path.join(self.folder_path, filename)
             output_filename = os.path.splitext(filename)[0] + ".hcx"
             output_path = os.path.join(output_dir, output_filename)
@@ -64,12 +75,19 @@ class WorkerThread(QThread):
                     'compressed_size': len(compressed_data)
                 }
                 
-                processed_count += 1
-                self.progress.emit(int(processed_count / total * 100), f"Compressed {filename}")
+                with QMutexLocker(self.mutex):
+                    processed_count += 1
+                    current_progress = int(processed_count / total * 100)
+                    # Throttle updates: emit at most every 100ms or when finished
+                    current_time = time.time()
+                    if current_time - last_emit_time > 0.1 or processed_count == total:
+                        self.progress.emit(current_progress, f"Compressed {processed_count}/{total}: {filename}")
+                        last_emit_time = current_time
                 return result
             except Exception as e:
                 print(f"Error processing {filename}: {e}")
-                processed_count += 1
+                with QMutexLocker(self.mutex):
+                    processed_count += 1
                 return None
 
         with ThreadPoolExecutor() as executor:
@@ -80,14 +98,26 @@ class WorkerThread(QThread):
 
     def run_extraction(self):
         output_dir = self.output_path
-        os.makedirs(output_dir, exist_ok=True)
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except Exception as e:
+            self.error.emit(f"Could not create output directory: {e}")
+            return
 
         files = [f for f in os.listdir(self.folder_path) if f.endswith('.hcx')]
+        if not files:
+            self.error.emit("No .hcx files found in the selected folder.")
+            return
+            
         total = len(files)
         processed_count = 0
+        last_emit_time = 0
 
         def process_hcx(filename):
-            nonlocal processed_count
+            nonlocal processed_count, last_emit_time
+            if self._is_cancelled:
+                return
+                
             input_path = os.path.join(self.folder_path, filename)
             try:
                 with open(input_path, 'rb') as f:
@@ -98,11 +128,18 @@ class WorkerThread(QThread):
                 output_path = os.path.join(output_dir, output_filename)
                 
                 self.encoder.write_image(output_path, img)
-                processed_count += 1
-                self.progress.emit(int(processed_count / total * 100), f"Extracted {filename}")
+                
+                with QMutexLocker(self.mutex):
+                    processed_count += 1
+                    current_progress = int(processed_count / total * 100)
+                    current_time = time.time()
+                    if current_time - last_emit_time > 0.1 or processed_count == total:
+                        self.progress.emit(current_progress, f"Extracted {processed_count}/{total}: {filename}")
+                        last_emit_time = current_time
             except Exception as e:
                 print(f"Error processing {filename}: {e}")
-                processed_count += 1
+                with QMutexLocker(self.mutex):
+                    processed_count += 1
 
         with ThreadPoolExecutor() as executor:
             list(executor.map(process_hcx, files))

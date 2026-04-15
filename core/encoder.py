@@ -7,8 +7,17 @@ import binascii
 from enum import IntEnum
 from dataclasses import dataclass
 from typing import Tuple, Optional
-# from scipy.ndimage import median_filter (Replaced with cv2 for speed)
 import cv2
+import logging
+
+# ============================================================
+# LOGGING SETUP
+# ============================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger("DNACompressor")
 
 # ============================================================
 # CONSTANTS & ENUMS
@@ -46,10 +55,14 @@ class HCXHeader:
     checksum: int = 0
     structure_size: int = 0
     noise_size: int = 0
+    timestamp: int = 0         # Audit: Unix timestamp
+    operator_id: bytes = b""    # Audit: Max 16 chars
     
     def pack(self) -> bytes:
+        # Pad operator_id to 16 bytes
+        op_id = self.operator_id[:16].ljust(16, b'\x00')
         return struct.pack(
-            '<4sBBBIIBBBIII',
+            '<4sBBBIIBBBIIIQ16s',
             self.magic,
             self.version,
             self.mode,
@@ -62,11 +75,21 @@ class HCXHeader:
             self.checksum,
             self.structure_size,
             self.noise_size,
+            self.timestamp,
+            op_id
         )
     
     @classmethod
     def unpack(cls, data: bytes) -> 'HCXHeader':
-        fields = struct.unpack('<4sBBBIIBBBIII', data[:30])
+        # Header size is now 54 bytes
+        if len(data) < 54:
+            raise ValueError(f"Invalid HCX data: header too short ({len(data)}/54 bytes)")
+            
+        try:
+            fields = struct.unpack('<4sBBBIIBBBIIIQ16s', data[:54])
+        except struct.error as e:
+            raise ValueError(f"Corrupt HCX header: {e}")
+
         h = cls()
         h.magic = fields[0]
         h.version = fields[1]
@@ -80,6 +103,19 @@ class HCXHeader:
         h.checksum = fields[9]
         h.structure_size = fields[10]
         h.noise_size = fields[11]
+        h.timestamp = fields[12]
+        h.operator_id = fields[13].rstrip(b'\x00')
+        
+        # Validation
+        if h.magic != MAGIC:
+            raise ValueError(f"Invalid HCX magic: {h.magic.hex()} (expected {MAGIC.hex()})")
+        
+        if h.width == 0 or h.height == 0 or h.width > 20000 or h.height > 20000:
+            raise ValueError(f"Invalid image dimensions in HCX header: {h.width}x{h.height}")
+            
+        if h.width * h.height > 100_000_000: # 100MP limit
+            raise ValueError(f"Image resolution exceeds 100MP limit: {h.width}x{h.height}")
+            
         return h
 
 # ============================================================
@@ -115,7 +151,7 @@ class DNAEncoder:
             return PixelFormat.MONO12
         raise ValueError(f"Unsupported image format: dtype={image.dtype}")
 
-    def encode(self, image: np.ndarray, mode: CompressionMode) -> bytes:
+    def encode(self, image: np.ndarray, mode: CompressionMode, operator_id: str = "SYS_001") -> bytes:
         # Create a new compressor for each task to ensure thread-safety
         compressor = zstd.ZstdCompressor(level=self.zstd_level)
         
@@ -123,6 +159,8 @@ class DNAEncoder:
         channels = 1 if image.ndim == 2 else image.shape[2]
         pixel_fmt = self._detect_pixel_format(image)
         checksum = self._checksum(image)
+        timestamp = int(time.time())
+        op_id_bytes = operator_id.encode('ascii', 'ignore')[:16]
 
         if mode == CompressionMode.LOSSLESS:
             # Global Lossless: directly compress the pixel stream
@@ -130,17 +168,21 @@ class DNAEncoder:
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=0, zstd_level=self.zstd_level,
-                checksum=checksum, structure_size=len(payload), noise_size=0
+                checksum=checksum, structure_size=len(payload), noise_size=0,
+                timestamp=timestamp, operator_id=op_id_bytes
             )
             return header.pack() + payload
 
         elif mode == CompressionMode.DNA_LOSSY:
             structure = self._extract_structure(image)
             payload = compressor.compress(structure.tobytes())
+            # For lossy, checksum should be of the saved structure to allow verification
+            struct_checksum = self._checksum(structure)
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
-                checksum=checksum, structure_size=len(payload), noise_size=0
+                checksum=struct_checksum, structure_size=len(payload), noise_size=0,
+                timestamp=timestamp, operator_id=op_id_bytes
             )
             return header.pack() + payload
 
@@ -153,7 +195,8 @@ class DNAEncoder:
             header = HCXHeader(
                 mode=mode, pixel_format=pixel_fmt, width=w, height=h,
                 channels=channels, filter_size=self.filter_size, zstd_level=self.zstd_level,
-                checksum=checksum, structure_size=len(struct_compressed), noise_size=len(noise_compressed)
+                checksum=checksum, structure_size=len(struct_compressed), noise_size=len(noise_compressed),
+                timestamp=timestamp, operator_id=op_id_bytes
             )
             return header.pack() + struct_compressed + noise_compressed
         
@@ -164,7 +207,7 @@ class DNAEncoder:
         decompressor = zstd.ZstdDecompressor()
         
         header = HCXHeader.unpack(data)
-        offset = 30
+        offset = 54 # Updated header offset
         h, w, ch = header.height, header.width, header.channels
         dtype = np.uint16 if header.pixel_format == PixelFormat.MONO12 else np.uint8
         
@@ -174,25 +217,42 @@ class DNAEncoder:
         else:
             shape = (h, w, ch)
 
-        if header.mode == CompressionMode.LOSSLESS:
-            raw = decompressor.decompress(data[offset:])
-            image = np.frombuffer(raw, dtype=dtype).reshape(shape)
-        
-        elif header.mode == CompressionMode.DNA_LOSSY:
-            raw = decompressor.decompress(data[offset:offset + header.structure_size])
-            image = np.frombuffer(raw, dtype=dtype).reshape(shape)
-        
-        elif header.mode == CompressionMode.DNA_LOSSLESS:
-            struct_raw = decompressor.decompress(data[offset:offset + header.structure_size])
-            structure = np.frombuffer(struct_raw, dtype=dtype).reshape(shape)
+        try:
+            if header.mode == CompressionMode.LOSSLESS:
+                raw = decompressor.decompress(data[offset:])
+                image = np.frombuffer(raw, dtype=dtype).reshape(shape)
             
-            noise_offset = offset + header.structure_size
-            noise_raw = decompressor.decompress(data[noise_offset:noise_offset + header.noise_size])
-            # Reconstruct using modulo arithmetic: (structure + noise) % 256
-            noise_u8 = np.frombuffer(noise_raw, dtype=np.uint8).reshape(shape)
+            elif header.mode == CompressionMode.DNA_LOSSY:
+                raw = decompressor.decompress(data[offset:offset + header.structure_size])
+                image = np.frombuffer(raw, dtype=dtype).reshape(shape)
             
-            recon = (structure.astype(np.uint16) + noise_u8.astype(np.uint16)) % 256
-            image = recon.astype(dtype)
+            elif header.mode == CompressionMode.DNA_LOSSLESS:
+                struct_raw = decompressor.decompress(data[offset:offset + header.structure_size])
+                structure = np.frombuffer(struct_raw, dtype=dtype).reshape(shape)
+                
+                noise_offset = offset + header.structure_size
+                noise_raw = decompressor.decompress(data[noise_offset:noise_offset + header.noise_size])
+                # Reconstruct using modulo arithmetic: (structure + noise) % 256
+                noise_u8 = np.frombuffer(noise_raw, dtype=np.uint8).reshape(shape)
+                
+                recon = (structure.astype(np.uint16) + noise_u8.astype(np.uint16)) % 256
+                image = recon.astype(dtype)
+            else:
+                raise ValueError(f"Unknown compression mode: {header.mode}")
+        except zstd.ZstdError as e:
+            raise ValueError(f"Decompression failed: {e}")
+        except ValueError as e:
+            if "reshape" in str(e):
+                raise ValueError(f"Data corruption: Decompressed size does not match header dimensions {w}x{h}")
+            raise e
+        except Exception as e:
+            raise ValueError(f"Unexpected error during decoding: {e}")
+
+        # Verification
+        current_checksum = self._checksum(image)
+        if current_checksum != header.checksum:
+            raise ValueError(f"Checksum mismatch! Data may be corrupted or tampered with. "
+                             f"(Expected: {header.checksum:08X}, Got: {current_checksum:08X})")
         
         return image, header
 
